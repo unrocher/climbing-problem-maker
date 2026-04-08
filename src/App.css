@@ -1,0 +1,2236 @@
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+
+const DEFAULT_STAGE_W = 1400;
+const DEFAULT_STAGE_H = 900;
+const STORAGE_KEY = "climbing-problem-maker-stage-v1";
+const FONT_HEAD = '"Orbitron", "Noto Sans JP", system-ui, sans-serif';
+const FONT_BODY = '"Noto Sans JP", system-ui, sans-serif';
+
+const UNR_BLUE = "#41b4bb";
+const UNR_PINK = "#eac8bd";
+const INK_MAIN = "#2f3b40";
+const INK_HEAD = "#2e6670";
+const INK_SUB = "#6b7e84";
+
+type Tool = "select" | "pan" | "circle" | "rect" | "polygon" | "detect";
+type ShapeType = "circle" | "rect" | "polygon";
+type FootRule = "自由" | "限定";
+type ViewMode = "editor" | "sheet";
+
+type Point = { x: number; y: number };
+type Bounds = { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number };
+
+type ShapeTags = {
+  start: boolean;
+  goal: boolean;
+  foot: boolean;
+  memo: string;
+};
+
+type ShapeItem = {
+  id: string;
+  index: number;
+  shapeType: ShapeType;
+  color: string;
+  points?: Point[];
+  center?: Point;
+  radius?: number;
+  rect?: { x: number; y: number; width: number; height: number };
+  bounds: Bounds;
+  seed?: Point;
+  threshold?: number;
+  tags: ShapeTags;
+};
+
+type DraftShape =
+  | { type: "circle"; center: Point; radius: number }
+  | { type: "rect"; x: number; y: number; width: number; height: number }
+  | null;
+
+type RouteMeta = {
+  title: string;
+  grade: string;
+  area: string;
+  setter: string;
+  comment: string;
+  colorName: string;
+  footRule: FootRule;
+  createdAt: string;
+};
+
+type ImageState = { src: string; width: number; height: number; name: string };
+type ViewState = { zoom: number; offsetX: number; offsetY: number };
+type Selection = { kind: "shape"; id: string } | null;
+
+type DetectDraft = {
+  polygon: Point[];
+  bounds: Bounds;
+  center: Point;
+  count: number;
+  threshold: number;
+  seed: Point;
+  label?: string;
+};
+
+
+const SHAPE_COLORS = [
+  "#ec4899",
+  "#f59e0b",
+  "#22c55e",
+  "#3b82f6",
+  "#8b5cf6",
+  "#d55645",
+  "#0f172a",
+];
+
+function uid(prefix = "id") {
+  return `${prefix}_${Math.random().toString(36).slice(2, 10)}`;
+}
+function clamp(v: number, min: number, max: number) {
+  return Math.max(min, Math.min(max, v));
+}
+function defaultRouteMeta(): RouteMeta {
+  return {
+    title: "LD 1",
+    grade: "5Q",
+    area: "Main Wall",
+    setter: "",
+    comment: "",
+    colorName: "ピンク",
+    footRule: "限定",
+    createdAt: new Date().toISOString().slice(0, 10),
+  };
+}
+function calcBounds(points: Point[]): Bounds {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of points) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return { minX, minY, maxX, maxY, width: maxX - minX, height: maxY - minY };
+}
+function pointDistance(a: Point, b: Point) {
+  const dx = a.x - b.x;
+  const dy = a.y - b.y;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+function centroid(points: Point[]): Point {
+  let x = 0, y = 0;
+  for (const p of points) { x += p.x; y += p.y; }
+  return { x: x / points.length, y: y / points.length };
+}
+function pointInPolygon(point: Point, polygon: Point[]): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i].x, yi = polygon[i].y;
+    const xj = polygon[j].x, yj = polygon[j].y;
+    const intersect =
+      yi > point.y !== yj > point.y &&
+      point.x < ((xj - xi) * (point.y - yi)) / ((yj - yi) || 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+function fitView(imageW: number, imageH: number, stageW: number, stageH: number): ViewState {
+  if (!imageW || !imageH || !stageW || !stageH) return { zoom: 1, offsetX: 0, offsetY: 0 };
+  const zoom = Math.min(stageW / imageW, stageH / imageH);
+  return {
+    zoom,
+    offsetX: (stageW - imageW * zoom) / 2,
+    offsetY: (stageH - imageH * zoom) / 2,
+  };
+}
+function getImageDataFromImage(img: HTMLImageElement) {
+  const canvas = document.createElement("canvas");
+  canvas.width = img.naturalWidth;
+  canvas.height = img.naturalHeight;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) return null;
+  ctx.drawImage(img, 0, 0);
+  return ctx.getImageData(0, 0, canvas.width, canvas.height);
+}
+function rgbaAt(imageData: ImageData, x: number, y: number) {
+  const { width, data } = imageData;
+  const i = (y * width + x) * 4;
+  return { r: data[i], g: data[i + 1], b: data[i + 2], a: data[i + 3] };
+}
+function colorDistance(a: { r: number; g: number; b: number }, b: { r: number; g: number; b: number }) {
+  const dr = a.r - b.r, dg = a.g - b.g, db = a.b - b.b;
+  return Math.sqrt(dr * dr + dg * dg + db * db);
+}
+function convexHull(points: Point[]): Point[] {
+  if (points.length <= 3) return points.slice();
+  const pts = [...points].sort((a, b) => (a.x === b.x ? a.y - b.y : a.x - b.x));
+  const cross = (o: Point, a: Point, b: Point) =>
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower: Point[] = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) lower.pop();
+    lower.push(p);
+  }
+  const upper: Point[] = [];
+  for (let i = pts.length - 1; i >= 0; i -= 1) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) upper.pop();
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+function simplifyPolygon(points: Point[], step = 3): Point[] {
+  if (points.length <= 16) return points;
+  const out: Point[] = [];
+  for (let i = 0; i < points.length; i += step) out.push(points[i]);
+  return out.length >= 3 ? out : points;
+}
+function smoothPolygon(points: Point[]): Point[] {
+  if (points.length < 4) return points;
+  return points.map((p, i) => {
+    const prev = points[(i - 1 + points.length) % points.length];
+    const next = points[(i + 1) % points.length];
+    return { x: (prev.x + p.x * 2 + next.x) / 4, y: (prev.y + p.y * 2 + next.y) / 4 };
+  });
+}
+
+function averageSeedPoint(imageData: ImageData, sx: number, sy: number, radius = 3): Point {
+  const width = imageData.width;
+  const height = imageData.height;
+  let totalWeight = 0;
+  let sumX = 0;
+  let sumY = 0;
+  let base = rgbaAt(imageData, clamp(Math.round(sx), 0, width - 1), clamp(Math.round(sy), 0, height - 1));
+
+  for (let yy = -radius; yy <= radius; yy += 1) {
+    for (let xx = -radius; xx <= radius; xx += 1) {
+      const x = clamp(Math.round(sx + xx), 0, width - 1);
+      const y = clamp(Math.round(sy + yy), 0, height - 1);
+      const c = rgbaAt(imageData, x, y);
+      const dist = Math.sqrt(xx * xx + yy * yy);
+      const spatial = Math.max(0.15, 1 - dist / Math.max(1, radius + 0.5));
+      const colorSim = 1 / (1 + colorDistance(base, c) * 0.06);
+      const weight = spatial * colorSim;
+      totalWeight += weight;
+      sumX += x * weight;
+      sumY += y * weight;
+    }
+  }
+  if (totalWeight <= 0) return { x: sx, y: sy };
+  return { x: sumX / totalWeight, y: sumY / totalWeight };
+}
+
+
+function buildDetectCandidates(
+  imageData: ImageData,
+  seedPoint: Point,
+  threshold: number
+): DetectDraft[] {
+  const presets: DetectPreset[] = [
+    { id: "tight", label: "小さめ", threshold: Math.max(8, threshold - 10) },
+    { id: "base", label: "標準", threshold },
+    { id: "wide", label: "広め", threshold: Math.min(110, threshold + 12) },
+  ];
+
+  return uniqueDetectDrafts(
+    presets
+      .map((preset) => {
+        const res = detectRegionPolygon(imageData, seedPoint.x, seedPoint.y, preset.threshold, 50000);
+        return res ? { ...res, label: preset.label, threshold: preset.threshold } : null;
+      })
+      .filter(Boolean) as DetectDraft[]
+  );
+}
+
+
+function polygonToSparsePoints(poly: Point[], step = 6): Point[] {
+  const out: Point[] = [];
+  for (let i = 0; i < poly.length; i += Math.max(1, step)) out.push(poly[i]);
+  return out.length ? out : poly;
+}
+
+function mergeDetectFromSamples(
+  imageData: ImageData,
+  samples: Point[],
+  threshold: number
+): DetectDraft | null {
+  const merged: Point[] = [];
+  const usedSeeds: Point[] = [];
+
+  for (const sample of samples) {
+    const seed = averageSeedPoint(imageData, sample.x, sample.y, 3);
+    const tooClose = usedSeeds.some((s) => pointDistance(s, seed) < 10);
+    if (tooClose) continue;
+    usedSeeds.push(seed);
+
+    const res = detectRegionPolygon(imageData, seed.x, seed.y, threshold, 50000);
+    if (!res) continue;
+    merged.push(...polygonToSparsePoints(res.polygon, Math.max(1, Math.floor(res.polygon.length / 24))));
+  }
+
+  if (merged.length < 12) return null;
+
+  let poly = convexHull(merged);
+  poly = smoothPolygon(simplifyPolygon(poly, Math.max(1, Math.floor(poly.length / 24))));
+  if (poly.length < 3) return null;
+
+  const bounds = calcBounds(poly);
+  return {
+    polygon: poly,
+    bounds,
+    center: centroid(poly),
+    count: merged.length,
+    threshold,
+    seed: usedSeeds[0] ?? samples[0],
+  };
+}
+
+function uniqueDetectDrafts(candidates: DetectDraft[]): DetectDraft[] {
+  const out: DetectDraft[] = [];
+  for (const cand of candidates) {
+    const dupe = out.some((existing) => {
+      const dx = existing.center.x - cand.center.x;
+      const dy = existing.center.y - cand.center.y;
+      const centerDist = Math.sqrt(dx * dx + dy * dy);
+      const areaA = Math.max(1, existing.bounds.width * existing.bounds.height);
+      const areaB = Math.max(1, cand.bounds.width * cand.bounds.height);
+      const areaRatio = Math.max(areaA, areaB) / Math.min(areaA, areaB);
+      return centerDist < 18 && areaRatio < 1.35;
+    });
+    if (!dupe) out.push(cand);
+  }
+  return out;
+}
+function detectRegionPolygon(imageData: ImageData, sx: number, sy: number, threshold = 40, maxPixels = 50000): DetectDraft | null {
+  const width = imageData.width, height = imageData.height;
+  const startX = clamp(Math.round(sx), 0, width - 1);
+  const startY = clamp(Math.round(sy), 0, height - 1);
+  const seedColor = rgbaAt(imageData, startX, startY);
+  const visited = new Uint8Array(width * height);
+  const qx = new Int32Array(maxPixels);
+  const qy = new Int32Array(maxPixels);
+  let head = 0, tail = 0;
+  const maskPoints: Point[] = [];
+  let sumX = 0, sumY = 0;
+
+  const push = (x: number, y: number) => {
+    if (tail >= maxPixels) return;
+    qx[tail] = x; qy[tail] = y; tail += 1;
+  };
+
+  push(startX, startY);
+  visited[startY * width + startX] = 1;
+
+  while (head < tail) {
+    const x = qx[head], y = qy[head];
+    head += 1;
+    const c = rgbaAt(imageData, x, y);
+    if (c.a === 0 || colorDistance(seedColor, c) > threshold) continue;
+    maskPoints.push({ x, y });
+    sumX += x; sumY += y;
+
+    const neighbors = [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]];
+    for (const [nx, ny] of neighbors) {
+      if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
+      const idx = ny * width + nx;
+      if (visited[idx]) continue;
+      visited[idx] = 1;
+      if (tail < maxPixels) push(nx, ny);
+    }
+  }
+
+  if (maskPoints.length < 24) return null;
+  let poly = convexHull(maskPoints.filter((_, i) => i % Math.max(1, Math.floor(maskPoints.length / 250)) === 0));
+  poly = smoothPolygon(simplifyPolygon(poly, Math.max(1, Math.floor(poly.length / 20))));
+  if (poly.length < 3) return null;
+
+  return {
+    polygon: poly,
+    bounds: calcBounds(poly),
+    center: { x: sumX / maskPoints.length, y: sumY / maskPoints.length },
+    count: maskPoints.length,
+    threshold,
+    seed: { x: startX, y: startY },
+  };
+}
+function shapeBoundsFromItem(item: ShapeItem): Bounds {
+  if (item.shapeType === "circle" && item.center && typeof item.radius === "number") {
+    return {
+      minX: item.center.x - item.radius,
+      minY: item.center.y - item.radius,
+      maxX: item.center.x + item.radius,
+      maxY: item.center.y + item.radius,
+      width: item.radius * 2,
+      height: item.radius * 2,
+    };
+  }
+  if (item.shapeType === "rect" && item.rect) {
+    return {
+      minX: item.rect.x,
+      minY: item.rect.y,
+      maxX: item.rect.x + item.rect.width,
+      maxY: item.rect.y + item.rect.height,
+      width: item.rect.width,
+      height: item.rect.height,
+    };
+  }
+  return calcBounds(item.points || []);
+}
+function createDefaultTags(): ShapeTags {
+  return { start: false, goal: false, foot: false, memo: "" };
+}
+function shapeLabel(shape: ShapeItem) {
+  const tags = [];
+  if (shape.tags.start) tags.push("S");
+  if (shape.tags.goal) tags.push("G");
+  if (shape.tags.foot) tags.push("FOOT");
+  return tags.join(" / ");
+}
+function hitShape(shape: ShapeItem, p: Point, zoom: number) {
+  if (shape.shapeType === "circle" && shape.center && typeof shape.radius === "number") {
+    return pointDistance(shape.center, p) <= shape.radius;
+  }
+  if (shape.shapeType === "rect" && shape.rect) {
+    return p.x >= shape.rect.x && p.x <= shape.rect.x + shape.rect.width && p.y >= shape.rect.y && p.y <= shape.rect.y + shape.rect.height;
+  }
+  if (shape.points && shape.points.length >= 3 && pointInPolygon(p, shape.points)) return true;
+  const b = shape.bounds;
+  const pad = 8 / zoom;
+  return p.x >= b.minX - pad && p.x <= b.maxX + pad && p.y >= b.minY - pad && p.y <= b.maxY + pad;
+}
+
+function pointNearBounds(p: Point, bounds: Bounds, pad = 24): boolean {
+  const cx = (bounds.minX + bounds.maxX) / 2;
+  const cy = (bounds.minY + bounds.maxY) / 2;
+  const radialPad = Math.max(bounds.width, bounds.height) * 0.35;
+  const dx = p.x - cx;
+  const dy = p.y - cy;
+  const nearBox =
+    p.x >= bounds.minX - pad &&
+    p.x <= bounds.maxX + pad &&
+    p.y >= bounds.minY - pad &&
+    p.y <= bounds.maxY + pad;
+  const nearCenter = Math.sqrt(dx * dx + dy * dy) <= Math.max(bounds.width, bounds.height) / 2 + radialPad + pad;
+  return nearBox || nearCenter;
+}
+
+
+function removeNearbySamplePoints(points: Point[], center: Point, radius: number): Point[] {
+  return points.filter((pt) => pointDistance(pt, center) > radius);
+}
+
+function stagePointFromClient(
+  clientX: number,
+  clientY: number,
+  stageEl: HTMLDivElement,
+  view: ViewState,
+  image: ImageState
+): Point | null {
+  if (!image.width || !image.height) return null;
+  const rect = stageEl.getBoundingClientRect();
+  const px = clientX - rect.left;
+  const py = clientY - rect.top;
+  return {
+    x: clamp((px - view.offsetX) / view.zoom, 0, image.width),
+    y: clamp((py - view.offsetY) / view.zoom, 0, image.height),
+  };
+}
+
+function zoomAroundScreenPoint(
+  prev: ViewState,
+  nextZoom: number,
+  screenX: number,
+  screenY: number
+): ViewState {
+  const worldX = (screenX - prev.offsetX) / prev.zoom;
+  const worldY = (screenY - prev.offsetY) / prev.zoom;
+  return {
+    zoom: nextZoom,
+    offsetX: screenX - worldX * nextZoom,
+    offsetY: screenY - worldY * nextZoom,
+  };
+}
+function updateShapeTag(
+  setShapes: React.Dispatch<React.SetStateAction<ShapeItem[]>>,
+  id: string,
+  key: "start" | "goal" | "foot",
+  value: boolean
+) {
+  setShapes((prev) => prev.map((s) => (s.id === id ? { ...s, tags: { ...s.tags, [key]: value } } : s)));
+}
+function loadFontLink(href: string, id: string) {
+  if (document.getElementById(id)) return;
+  const link = document.createElement("link");
+  link.id = id;
+  link.rel = "stylesheet";
+  link.href = href;
+  document.head.appendChild(link);
+}
+function wrapText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  maxWidth: number,
+  lineHeight: number
+) {
+  const chars = text.split("");
+  let line = "";
+  let yy = y;
+  for (const ch of chars) {
+    const test = line + ch;
+    if (ctx.measureText(test).width > maxWidth && line) {
+      ctx.fillText(line, x, yy);
+      line = ch;
+      yy += lineHeight;
+    } else {
+      line = test;
+    }
+  }
+  if (line) ctx.fillText(line, x, yy);
+}
+function renderSheetCanvas(
+  ctx: CanvasRenderingContext2D,
+  image: HTMLImageElement | null,
+  imageState: ImageState,
+  routeMeta: RouteMeta,
+  shapes: ShapeItem[]
+) {
+  const w = DEFAULT_STAGE_W;
+  const h = DEFAULT_STAGE_H;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = "#fffdfa";
+  ctx.fillRect(0, 0, w, h);
+
+  const pad = 48;
+  const sideW = 300;
+  const imageX = pad + sideW + 24;
+  const imageY = pad + 24;
+  const imageW = w - imageX - pad;
+  const imageH = h - imageY - pad - 180;
+
+  ctx.fillStyle = INK_HEAD;
+  ctx.font = `700 18px ${FONT_HEAD}`;
+  ctx.fillText("UN ROCHER", pad, pad + 10);
+  ctx.font = `900 42px ${FONT_HEAD}`;
+  ctx.fillText("PROBLEM SHEET", pad, pad + 58);
+
+  ctx.fillStyle = INK_SUB;
+  ctx.font = `500 15px ${FONT_BODY}`;
+  ctx.fillText(`DATE`, pad, pad + 102);
+  ctx.fillText(`AREA`, pad, pad + 152);
+  ctx.fillText(`SETTER`, pad, pad + 202);
+  ctx.fillText(`GRADE`, pad, pad + 252);
+  ctx.fillText(`FOOT`, pad, pad + 302);
+
+  ctx.font = `700 24px ${FONT_HEAD}`;
+  ctx.fillText(routeMeta.createdAt || "-", pad + 92, pad + 103);
+  ctx.fillText(routeMeta.grade || "-", pad + 92, pad + 253);
+
+  ctx.font = `700 19px ${FONT_BODY}`;
+  ctx.fillText(routeMeta.area || "-", pad + 92, pad + 153);
+  ctx.fillText(routeMeta.setter || "-", pad + 92, pad + 203);
+  ctx.fillText(routeMeta.footRule || "-", pad + 92, pad + 303);
+
+  ctx.strokeStyle = "rgba(65,180,187,0.45)";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(imageX, imageY, imageW, imageH);
+
+  if (image && imageState.width && imageState.height) {
+    const scale = Math.min(imageW / imageState.width, imageH / imageState.height);
+    const drawW = imageState.width * scale;
+    const drawH = imageState.height * scale;
+    const dx = imageX + (imageW - drawW) / 2;
+    const dy = imageY + (imageH - drawH) / 2;
+    ctx.drawImage(image, dx, dy, drawW, drawH);
+
+    ctx.save();
+    ctx.translate(dx, dy);
+    ctx.scale(scale, scale);
+    for (const shape of shapes) {
+      drawShapeOnCtx(ctx, shape, false, true);
+    }
+    ctx.restore();
+  }
+
+  const noteY = h - 136;
+  ctx.font = `800 16px ${FONT_HEAD}`;
+  ctx.fillStyle = INK_HEAD;
+  ctx.fillText("COMMENT", pad, noteY);
+  ctx.strokeStyle = "rgba(65,180,187,0.45)";
+  ctx.lineWidth = 2;
+  ctx.strokeRect(pad, noteY + 14, w - pad * 2, 74);
+  ctx.font = `500 16px ${FONT_BODY}`;
+  ctx.fillStyle = INK_MAIN;
+  wrapText(ctx, routeMeta.comment || "-", pad + 14, noteY + 40, w - pad * 2 - 28, 24);
+  ctx.font = `700 16px ${FONT_HEAD}`;
+  ctx.fillStyle = INK_HEAD;
+  ctx.fillText(routeMeta.title || "LD 1", imageX, pad - 6);
+}
+function drawShapeOnCtx(ctx: CanvasRenderingContext2D, shape: ShapeItem, selected: boolean, showLabels: boolean) {
+  ctx.save();
+  ctx.strokeStyle = shape.color;
+  ctx.fillStyle = `${shape.color}22`;
+  ctx.lineWidth = selected ? 3 : 1.5;
+
+  if (shape.shapeType === "circle" && shape.center && typeof shape.radius === "number") {
+    ctx.beginPath();
+    ctx.arc(shape.center.x, shape.center.y, shape.radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  } else if (shape.shapeType === "rect" && shape.rect) {
+    ctx.beginPath();
+    ctx.rect(shape.rect.x, shape.rect.y, shape.rect.width, shape.rect.height);
+    ctx.fill();
+    ctx.stroke();
+  } else if (shape.points && shape.points.length >= 3) {
+    ctx.beginPath();
+    shape.points.forEach((pt, idx) => {
+      if (idx === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    });
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  if (showLabels) {
+    const text = shapeLabel(shape);
+    if (text) {
+      ctx.font = `13px ${FONT_HEAD}`;
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = "rgba(255,255,255,0.85)";
+      ctx.fillStyle = INK_HEAD;
+      ctx.strokeText(text, shape.bounds.minX, shape.bounds.minY - 8);
+      ctx.fillText(text, shape.bounds.minX, shape.bounds.minY - 8);
+    }
+  }
+  ctx.restore();
+}
+
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section style={{ marginBottom: 14 }}>
+      <div style={styles.sectionTitle}>{title}</div>
+      {children}
+    </section>
+  );
+}
+function Field({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <label style={{ display: "block", marginBottom: 8 }}>
+      <div style={styles.fieldLabel}>{label}</div>
+      {children}
+    </label>
+  );
+}
+function SvgShape({
+  shape,
+  selected,
+  showLabels,
+}: {
+  shape: ShapeItem;
+  selected: boolean;
+  showLabels: boolean;
+}) {
+  const label = shapeLabel(shape);
+  const handles = useMemo(() => {
+    if (!selected) return [];
+    if (shape.shapeType === "circle" && shape.center && typeof shape.radius === "number") {
+      return [
+        { x: shape.center.x - shape.radius, y: shape.center.y - shape.radius },
+        { x: shape.center.x + shape.radius, y: shape.center.y - shape.radius },
+        { x: shape.center.x + shape.radius, y: shape.center.y + shape.radius },
+        { x: shape.center.x - shape.radius, y: shape.center.y + shape.radius },
+      ];
+    }
+    if (shape.shapeType === "rect" && shape.rect) {
+      return [
+        { x: shape.rect.x, y: shape.rect.y },
+        { x: shape.rect.x + shape.rect.width, y: shape.rect.y },
+        { x: shape.rect.x + shape.rect.width, y: shape.rect.y + shape.rect.height },
+        { x: shape.rect.x, y: shape.rect.y + shape.rect.height },
+      ];
+    }
+    return shape.points ?? [];
+  }, [selected, shape]);
+
+  return (
+    <g>
+      {shape.shapeType === "circle" && shape.center && typeof shape.radius === "number" ? (
+        <circle
+          cx={shape.center.x}
+          cy={shape.center.y}
+          r={shape.radius}
+          fill={`${shape.color}22`}
+          stroke={shape.color}
+          strokeWidth={selected ? 3 : 1.5}
+        />
+      ) : null}
+
+      {shape.shapeType === "rect" && shape.rect ? (
+        <rect
+          x={shape.rect.x}
+          y={shape.rect.y}
+          width={shape.rect.width}
+          height={shape.rect.height}
+          fill={`${shape.color}22`}
+          stroke={shape.color}
+          strokeWidth={selected ? 3 : 1.5}
+        />
+      ) : null}
+
+      {shape.shapeType === "polygon" && shape.points && shape.points.length >= 3 ? (
+        <polygon
+          points={shape.points.map((p) => `${p.x},${p.y}`).join(" ")}
+          fill={`${shape.color}22`}
+          stroke={shape.color}
+          strokeWidth={selected ? 3 : 1.5}
+        />
+      ) : null}
+
+      {showLabels && label ? (
+        <text
+          x={shape.bounds.minX}
+          y={shape.bounds.minY - 8}
+          fontSize={13}
+          fontFamily={FONT_HEAD}
+          fill={INK_HEAD}
+          stroke="rgba(255,255,255,0.9)"
+          strokeWidth={3}
+          paintOrder="stroke"
+        >
+          {label}
+        </text>
+      ) : null}
+
+      {selected
+        ? handles.map((h, idx) => (
+            <circle key={idx} cx={h.x} cy={h.y} r={4.5} fill="#fff" stroke={shape.color} strokeWidth={2} />
+          ))
+        : null}
+    </g>
+  );
+}
+
+export default function App() {
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageRef = useRef<HTMLImageElement | null>(null);
+  const imageDataRef = useRef<ImageData | null>(null);
+  const detectHudRef = useRef<HTMLDivElement | null>(null);
+  const [stageSize, setStageSize] = useState({ width: DEFAULT_STAGE_W, height: DEFAULT_STAGE_H });
+  const dragModeRef = useRef<"view" | "zoom" | "detect-drag" | "shape" | "new-circle" | "new-rect" | null>(null);
+  const dragStartRef = useRef<any>(null);
+  const detectSeedRef = useRef<Point | null>(null);
+  const detectStampLastRef = useRef<Point | null>(null);
+  const detectDraftRef = useRef<DetectDraft | null>(null);
+  const detectSamplePointsRef = useRef<Point[]>([]);
+
+  const [tool, setTool] = useState<Tool>("select");
+  const [viewMode, setViewMode] = useState<ViewMode>("editor");
+  const [threshold, setThreshold] = useState(40);
+  const [view, setView] = useState<ViewState>({ zoom: 1, offsetX: 0, offsetY: 0 });
+  const [imageState, setImageState] = useState<ImageState>({ src: "", width: 0, height: 0, name: "" });
+  const [routeMeta, setRouteMeta] = useState<RouteMeta>(defaultRouteMeta());
+  const [shapes, setShapes] = useState<ShapeItem[]>([]);
+  const [selection, setSelection] = useState<Selection>(null);
+  const [selectedColor, setSelectedColor] = useState("#ec4899");
+  const [draftShape, setDraftShape] = useState<DraftShape>(null);
+  const [detectDraft, setDetectDraft] = useState<DetectDraft | null>(null);
+  const [detectSamplePoints, setDetectSamplePoints] = useState<Point[]>([]);
+  const [polygonDraftPoints, setPolygonDraftPoints] = useState<Point[]>([]);
+  const [showLabels, setShowLabels] = useState(true);
+  const [detectDragMode, setDetectDragMode] = useState(true);
+  const [isSpacePanning, setIsSpacePanning] = useState(false);
+  const [hoverImagePoint, setHoverImagePoint] = useState<Point | null>(null);
+  const [detectHudAnchor, setDetectHudAnchor] = useState<Point | null>(null);
+  const detectKnobWrapRef = useRef<HTMLDivElement | null>(null);
+  const [status, setStatus] = useState("div + SVG ステージ方式。Shiftドラッグで移動、Shift+Altドラッグでアンカー付きズーム。自動検出は1ホールドをドラッグで安定取得。");
+
+  const selectedShape = useMemo(
+    () => (selection?.kind === "shape" ? shapes.find((s) => s.id === selection.id) ?? null : null),
+    [selection, shapes]
+  );
+
+  useEffect(() => {
+    detectDraftRef.current = detectDraft;
+  }, [detectDraft]);
+
+  useEffect(() => {
+    detectSamplePointsRef.current = detectSamplePoints;
+  }, [detectSamplePoints]);
+
+
+  useEffect(() => {
+    loadFontLink("https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;800;900&family=Noto+Sans+JP:wght@400;500;700;900&display=swap", "problem-sheet-fonts");
+  }, []);
+
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      const width = Math.max(320, Math.round(rect.width));
+      const height = Math.max(320, Math.round(rect.height));
+      setStageSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+
+    update();
+    const ro = new ResizeObserver(() => update());
+    ro.observe(el);
+    window.addEventListener("resize", update);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      const isTyping = tag === "input" || tag === "textarea" || tag === "select" || (e.target as HTMLElement | null)?.isContentEditable;
+      if (isTyping) return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        setIsSpacePanning(true);
+        return;
+      }
+      if (viewMode !== "editor") return;
+      if ((e.key === "Delete" || e.key === "Backspace") && selection?.kind === "shape" && !e.repeat) {
+        e.preventDefault();
+        setShapes((prev) => prev.filter((s) => s.id !== selection.id).map((s, i) => ({ ...s, index: i + 1 })));
+        setSelection(null);
+        setStatus("選択シェイプを削除しました。");
+        return;
+      }
+
+      if (detectDraft) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          setShapes((prev) => {
+            if (!detectDraft) return prev;
+            const next = {
+              id: uid("shape"),
+              index: prev.length + 1,
+              shapeType: "polygon" as const,
+              color: selectedColor,
+              points: detectDraft.polygon.map((p) => ({ ...p })),
+              bounds: detectDraft.bounds,
+              center: detectDraft.center,
+              seed: detectDraft.seed,
+              threshold: detectDraft.threshold,
+              tags: createDefaultTags(),
+            };
+            setSelection({ kind: "shape", id: next.id });
+            return [...prev, next];
+          });
+          setDetectDraft(null);
+          setDetectSamplePoints([]);
+          setStatus("自動検出シェイプを追加しました。");
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          detectDraftRef.current = null;
+          detectSamplePointsRef.current = [];
+          setDetectDraft(null);
+          setDetectSamplePoints([]);
+          setStatus("自動検出プレビューを破棄しました。");
+          return;
+        }
+      }
+
+      if (tool === "polygon") {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if (polygonDraftPoints.length >= 3) {
+            const points = polygonDraftPoints.map((p) => ({ ...p }));
+            const shape: ShapeItem = {
+              id: uid("shape"),
+              index: shapes.length + 1,
+              shapeType: "polygon",
+              color: selectedColor,
+              points,
+              bounds: calcBounds(points),
+              center: centroid(points),
+              tags: createDefaultTags(),
+            };
+            setShapes((prev) => [...prev, shape]);
+            setSelection({ kind: "shape", id: shape.id });
+            setPolygonDraftPoints([]);
+            setStatus("多角形シェイプを追加しました。");
+          }
+          return;
+        }
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setPolygonDraftPoints([]);
+          setDetectDraft(null);
+          setDetectSamplePoints([]);
+          setDraftShape(null);
+          setStatus("作成中のシェイプをキャンセルしました。");
+          return;
+        }
+        if (e.key === "Backspace" && polygonDraftPoints.length > 0) {
+          e.preventDefault();
+          setPolygonDraftPoints((prev) => prev.slice(0, -1));
+          setStatus("多角形の最後の点を取り消しました。");
+          return;
+        }
+      }
+      const k = e.key.toLowerCase();
+      if (k === "v") setTool("select");
+      if (k === "h") setTool("pan");
+      if (k === "c") setTool("circle");
+      if (k === "r") setTool("rect");
+      if (k === "p") setTool("polygon");
+      if (k === "d") setTool("detect");
+      if (e.key === "Escape") {
+        detectDraftRef.current = null;
+        detectSamplePointsRef.current = [];
+        setDetectDraft(null);
+        setDetectSamplePoints([]);
+        setDraftShape(null);
+        setPolygonDraftPoints([]);
+        setSelection(null);
+        setStatus("選択と作成中の状態を解除しました。");
+      }
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") setIsSpacePanning(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [detectDraft, viewMode, tool, selection, polygonDraftPoints, selectedColor, shapes.length]);
+
+  const loadImage = useCallback((file: File) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      imageRef.current = img;
+      imageDataRef.current = getImageDataFromImage(img);
+      setImageState({ src: url, width: img.naturalWidth, height: img.naturalHeight, name: file.name });
+      setView(fitView(img.naturalWidth, img.naturalHeight, stageSize.width, stageSize.height));
+      setShapes([]);
+      setSelection(null);
+      setDraftShape(null);
+      setDetectDraft(null);
+      setDetectSamplePoints([]);
+      setPolygonDraftPoints([]);
+      setStatus(`画像読込完了: ${file.name}`);
+    };
+    img.src = url;
+  }, []);
+
+  const addShape = useCallback((shape: Omit<ShapeItem, "id" | "index">) => {
+    const next: ShapeItem = { ...shape, id: uid("shape"), index: shapes.length + 1 };
+    setShapes((prev) => [...prev, next]);
+    setSelection({ kind: "shape", id: next.id });
+  }, [shapes.length]);
+
+  const hitTest = useCallback((p: Point): Selection => {
+    for (let i = shapes.length - 1; i >= 0; i -= 1) {
+      if (hitShape(shapes[i], p, view.zoom)) return { kind: "shape", id: shapes[i].id };
+    }
+    return null;
+  }, [shapes, view.zoom]);
+
+  const runDetect = useCallback((p: Point, samples?: Point[]) => {
+    const data = imageDataRef.current;
+    if (!data) return;
+
+    const samplePoints = samples && samples.length ? samples : [p];
+    detectSeedRef.current = p;
+    const draft = mergeDetectFromSamples(data, samplePoints, threshold);
+
+    if (!draft) {
+      setStatus("自動検出できませんでした。しきい値かドラッグ位置を調整してみてください。");
+      return;
+    }
+
+    setDetectDraft(draft);
+    setDraftShape(null);
+    setSelection(null);
+    setStatus(`自動検出プレビュー更新 / sample ${samplePoints.length}点`);
+  }, [threshold]);
+
+
+
+
+  useEffect(() => {
+    if (!detectSamplePoints.length) return;
+    const anchor = detectSamplePoints[detectSamplePoints.length - 1];
+    runDetect(anchor, detectSamplePoints);
+  }, [threshold]);
+
+  useEffect(() => {
+    if (!detectDraft) return;
+    setDetectHudAnchor((prev) => {
+      if (prev) return prev;
+      return {
+        x: detectDraft.bounds.maxX,
+        y: detectDraft.bounds.minY,
+      };
+    });
+  }, [detectDraft]);
+
+
+  const adjustThreshold = useCallback((delta: number) => {
+    setThreshold((prev) => clamp(prev + delta, 8, 160));
+  }, []);
+
+  const beginThresholdDrag = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+
+    const wrapEl = detectKnobWrapRef.current;
+    const rect = wrapEl?.getBoundingClientRect();
+    if (!rect) return;
+
+    const baseCenterY = rect.top + rect.height / 2;
+    const travel = 120; // expanded travel range for finer control
+    const minThreshold = 8;
+    const maxThreshold = 160;
+
+    const updateFromClientY = (clientY: number) => {
+      const ratio = clamp((baseCenterY - clientY + travel / 2) / travel, 0, 1);
+      const next = Number((minThreshold + ratio * (maxThreshold - minThreshold)).toFixed(2));
+      setThreshold(next);
+    };
+
+    updateFromClientY(e.clientY);
+
+    const onMove = (ev: PointerEvent) => {
+      updateFromClientY(ev.clientY);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  }, []);
+
+  const cancelDetect = useCallback(() => {
+    detectDraftRef.current = null;
+    detectSamplePointsRef.current = [];
+    setDetectDraft(null);
+    setDetectSamplePoints([]);
+    setStatus("自動検出プレビューを破棄しました。");
+  }, []);
+
+  const finalizeDetect = useCallback(() => {
+    if (!detectDraft) return;
+    addShape({
+      shapeType: "polygon",
+      color: selectedColor,
+      points: detectDraft.polygon.map((p) => ({ ...p })),
+      bounds: detectDraft.bounds,
+      center: detectDraft.center,
+      seed: detectDraft.seed,
+      threshold: detectDraft.threshold,
+      tags: createDefaultTags(),
+    });
+    detectDraftRef.current = null;
+    detectSamplePointsRef.current = [];
+    setDetectDraft(null);
+    setDetectSamplePoints([]);
+    setStatus("自動検出シェイプを追加しました。");
+  }, [addShape, detectDraft, selectedColor]);
+
+
+  const finalizePolygon = useCallback(() => {
+    if (polygonDraftPoints.length < 3) {
+      setStatus("多角形は3点以上必要です。");
+      return;
+    }
+    const points = polygonDraftPoints.map((p) => ({ ...p }));
+    addShape({
+      shapeType: "polygon",
+      color: selectedColor,
+      points,
+      bounds: calcBounds(points),
+      center: centroid(points),
+      tags: createDefaultTags(),
+    });
+    setPolygonDraftPoints([]);
+    setStatus("多角形シェイプを追加しました。");
+  }, [addShape, polygonDraftPoints, selectedColor]);
+
+  const exportJson = useCallback(() => {
+    const payload = { routeMeta, threshold, shapes, imageName: imageState.name };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${routeMeta.title || "problem"}-data.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, [imageState.name, routeMeta, shapes, threshold]);
+
+  const saveLocal = useCallback(() => {
+    const payload = { routeMeta, threshold, shapes, imageName: imageState.name, view };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    setStatus("ブラウザ保存しました。");
+  }, [imageState.name, routeMeta, shapes, threshold, view]);
+
+  const loadLocal = useCallback(() => {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (!raw) {
+      setStatus("保存データがありません。");
+      return;
+    }
+    try {
+      const data = JSON.parse(raw);
+      if (data.routeMeta) setRouteMeta({ ...defaultRouteMeta(), ...data.routeMeta });
+      if (typeof data.threshold === "number") setThreshold(data.threshold);
+      if (Array.isArray(data.shapes)) setShapes(data.shapes);
+      if (data.view) setView(data.view);
+      setSelection(null);
+      setDraftShape(null);
+      setDetectDraft(null);
+      setDetectSamplePoints([]);
+      setPolygonDraftPoints([]);
+      setStatus("保存データを読み込みました。画像は必要なら再読込してください。");
+    } catch {
+      setStatus("保存データ読込に失敗しました。");
+    }
+  }, []);
+
+  const exportPng = useCallback(() => {
+    const out = document.createElement("canvas");
+    out.width = DEFAULT_STAGE_W;
+    out.height = DEFAULT_STAGE_H;
+    const ctx = out.getContext("2d");
+    if (!ctx) return;
+    if (viewMode === "sheet") {
+      renderSheetCanvas(ctx, imageRef.current, imageState, routeMeta, shapes);
+    } else {
+      ctx.fillStyle = "#eef7f8";
+      ctx.fillRect(0, 0, DEFAULT_STAGE_W, DEFAULT_STAGE_H);
+      if (imageRef.current && imageState.src) {
+        ctx.drawImage(imageRef.current, view.offsetX, view.offsetY, imageState.width * view.zoom, imageState.height * view.zoom);
+      }
+      for (const shape of shapes) drawShapeOnCtx(ctx, shape, selection?.kind === "shape" && selection.id === shape.id, showLabels);
+    }
+    const a = document.createElement("a");
+    a.href = out.toDataURL("image/png");
+    a.download = `${routeMeta.title || "problem-sheet"}-${viewMode}.png`;
+    a.click();
+    setStatus("PNGを書き出しました。");
+  }, [imageState, routeMeta, selection, shapes, showLabels, view, viewMode]);
+
+  const onStagePointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (viewMode === "sheet") return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest?.('[data-detect-hud="true"]')) return;
+    const stage = stageRef.current;
+    if (!stage || !imageState.width) return;
+    const p = stagePointFromClient(e.clientX, e.clientY, stage, view, imageState);
+    if (!p) return;
+
+    if ((e.shiftKey && e.altKey) || (e.shiftKey && tool === "pan" && e.altKey)) {
+      const rect = stage.getBoundingClientRect();
+      const anchorX = e.clientX - rect.left;
+      const anchorY = e.clientY - rect.top;
+      dragModeRef.current = "zoom";
+      dragStartRef.current = {
+        x: e.clientX,
+        y: e.clientY,
+        zoom: view.zoom,
+        anchorX,
+        anchorY,
+      };
+      setStatus("Shift+Altドラッグでズーム調整中");
+      return;
+    }
+
+    if (e.shiftKey || tool === "pan" || isSpacePanning || e.button === 1) {
+      dragModeRef.current = "view";
+      dragStartRef.current = { x: e.clientX, y: e.clientY, offsetX: view.offsetX, offsetY: view.offsetY };
+      setStatus("Shiftドラッグで画面移動中");
+      return;
+    }
+
+    if (tool === "select") {
+      const hit = hitTest(p);
+      setSelection(hit);
+      if (hit) {
+        dragModeRef.current = "shape";
+        dragStartRef.current = { point: p };
+      }
+      return;
+    }
+
+    if (tool === "circle") {
+      setDraftShape({ type: "circle", center: p, radius: 1 });
+      dragModeRef.current = "new-circle";
+      dragStartRef.current = { center: p };
+      return;
+    }
+
+    if (tool === "rect") {
+      setDraftShape({ type: "rect", x: p.x, y: p.y, width: 1, height: 1 });
+      dragModeRef.current = "new-rect";
+      dragStartRef.current = { start: p };
+      return;
+    }
+
+    if (tool === "polygon") {
+      if (polygonDraftPoints.length > 0 && pointDistance(polygonDraftPoints[0], p) < 14 / view.zoom && polygonDraftPoints.length >= 3) {
+        finalizePolygon();
+        return;
+      }
+      setPolygonDraftPoints((prev) => [...prev, p]);
+      setStatus(`多角形頂点追加: ${polygonDraftPoints.length + 1}点`);
+      return;
+    }
+
+    if (tool === "detect") {
+      const currentDraft = detectDraftRef.current;
+      const currentSamples = detectSamplePointsRef.current;
+      const continuePad = Math.max(42, 72 / Math.max(view.zoom, 0.001));
+      const removeRadius = Math.max(16, 30 / Math.max(view.zoom, 0.001));
+      const shouldContinue =
+        !!currentDraft &&
+        currentSamples.length > 0 &&
+        pointNearBounds(p, currentDraft.bounds, continuePad);
+
+      if (e.altKey && currentSamples.length > 0) {
+        const next = removeNearbySamplePoints(currentSamples, p, removeRadius);
+        detectSamplePointsRef.current = next;
+        setDetectSamplePoints(next);
+        if (next.length > 0) {
+          runDetect(p, next);
+          setStatus("Altドラッグで検出点を減らしました。");
+        } else {
+          detectDraftRef.current = null;
+          setDetectDraft(null);
+          setStatus("検出点がなくなったのでプレビューをクリアしました。");
+        }
+      } else if (shouldContinue) {
+        const next = [...currentSamples, p];
+        detectSamplePointsRef.current = next;
+        setDetectSamplePoints(next);
+        runDetect(p, next);
+        setStatus("自動検出を続きから再開しました。");
+      } else {
+        setDetectHudAnchor(null);
+        detectSamplePointsRef.current = [p];
+        setDetectSamplePoints([p]);
+        runDetect(p, [p]);
+        setStatus("自動検出を新しく開始しました。");
+      }
+
+      if (detectDragMode) {
+        detectStampLastRef.current = p;
+        dragModeRef.current = "detect-drag";
+        dragStartRef.current = { detectDrag: true, startPoint: p, continued: shouldContinue, removeMode: !!e.altKey };
+      }
+      return;
+    }
+  }, [detectDragMode, finalizePolygon, hitTest, imageState, isSpacePanning, polygonDraftPoints, runDetect, tool, view, viewMode]);
+
+  const onStagePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (viewMode === "sheet") return;
+    const stage = stageRef.current;
+    if (!stage || !imageState.width) return;
+
+    if (dragModeRef.current === "view" && dragStartRef.current) {
+      const ds = dragStartRef.current;
+      setView((prev) => ({
+        ...prev,
+        offsetX: ds.offsetX + (e.clientX - ds.x),
+        offsetY: ds.offsetY + (e.clientY - ds.y),
+      }));
+      return;
+    }
+
+    if (dragModeRef.current === "zoom" && dragStartRef.current) {
+      const ds = dragStartRef.current;
+      const dy = e.clientY - ds.y;
+      const factor = Math.exp(-dy * 0.01);
+      const nextZoom = clamp(ds.zoom * factor, 0.2, 8);
+      setView((prev) => zoomAroundScreenPoint(prev, nextZoom, ds.anchorX, ds.anchorY));
+      return;
+    }
+
+    const p = stagePointFromClient(e.clientX, e.clientY, stage, view, imageState);
+    if (!p) return;
+    setHoverImagePoint(p);
+
+    if (dragModeRef.current === "detect-drag" && dragStartRef.current?.detectDrag) {
+      const last = detectStampLastRef.current;
+      const spacing = 18 / Math.max(view.zoom, 0.001);
+      if (!last || pointDistance(last, p) >= spacing) {
+        detectStampLastRef.current = p;
+        const base = detectSamplePointsRef.current;
+        const removeMode = !!dragStartRef.current.removeMode;
+        if (removeMode) {
+          const removeRadius = Math.max(16, 30 / Math.max(view.zoom, 0.001));
+          const next = removeNearbySamplePoints(base, p, removeRadius);
+          detectSamplePointsRef.current = next;
+          setDetectSamplePoints(next);
+          if (next.length > 0) {
+            runDetect(p, next);
+          } else {
+            detectDraftRef.current = null;
+            setDetectDraft(null);
+          }
+        } else {
+          const next = [...base, p];
+          detectSamplePointsRef.current = next;
+          setDetectSamplePoints(next);
+          runDetect(p, next);
+        }
+      }
+      return;
+    }
+
+    if (dragModeRef.current === "new-circle" && dragStartRef.current) {
+      const center = dragStartRef.current.center as Point;
+      setDraftShape({ type: "circle", center, radius: pointDistance(center, p) });
+      return;
+    }
+
+    if (dragModeRef.current === "new-rect" && dragStartRef.current) {
+      const start = dragStartRef.current.start as Point;
+      setDraftShape({
+        type: "rect",
+        x: Math.min(start.x, p.x),
+        y: Math.min(start.y, p.y),
+        width: Math.abs(p.x - start.x),
+        height: Math.abs(p.y - start.y),
+      });
+      return;
+    }
+
+    if (dragModeRef.current === "shape" && dragStartRef.current && selection?.kind === "shape") {
+      const prevPoint = dragStartRef.current.point as Point;
+      const dx = p.x - prevPoint.x;
+      const dy = p.y - prevPoint.y;
+      setShapes((prev) =>
+        prev.map((shape) => {
+          if (shape.id !== selection.id) return shape;
+          if (shape.shapeType === "circle" && shape.center) {
+            const next = { ...shape, center: { x: shape.center.x + dx, y: shape.center.y + dy } };
+            return { ...next, bounds: shapeBoundsFromItem(next) };
+          }
+          if (shape.shapeType === "rect" && shape.rect) {
+            const next = { ...shape, rect: { ...shape.rect, x: shape.rect.x + dx, y: shape.rect.y + dy } };
+            return { ...next, bounds: shapeBoundsFromItem(next) };
+          }
+          if (shape.points) {
+            const points = shape.points.map((pt) => ({ x: pt.x + dx, y: pt.y + dy }));
+            const center = shape.center ? { x: shape.center.x + dx, y: shape.center.y + dy } : centroid(points);
+            const seed = shape.seed ? { x: shape.seed.x + dx, y: shape.seed.y + dy } : undefined;
+            return { ...shape, points, center, seed, bounds: calcBounds(points) };
+          }
+          return shape;
+        })
+      );
+      dragStartRef.current = { point: p };
+    }
+  }, [detectDragMode, imageState, runDetect, selection, tool, view, viewMode]);
+
+  const onStagePointerUp = useCallback(() => {
+    if (viewMode === "sheet") return;
+
+    if (draftShape?.type === "circle") {
+      if (draftShape.radius >= 4) {
+        addShape({
+          shapeType: "circle",
+          color: selectedColor,
+          center: draftShape.center,
+          radius: draftShape.radius,
+          bounds: {
+            minX: draftShape.center.x - draftShape.radius,
+            minY: draftShape.center.y - draftShape.radius,
+            maxX: draftShape.center.x + draftShape.radius,
+            maxY: draftShape.center.y + draftShape.radius,
+            width: draftShape.radius * 2,
+            height: draftShape.radius * 2,
+          },
+          tags: createDefaultTags(),
+        });
+      }
+      setDraftShape(null);
+    }
+
+    if (draftShape?.type === "rect") {
+      if (draftShape.width >= 4 && draftShape.height >= 4) {
+        addShape({
+          shapeType: "rect",
+          color: selectedColor,
+          rect: { x: draftShape.x, y: draftShape.y, width: draftShape.width, height: draftShape.height },
+          bounds: {
+            minX: draftShape.x,
+            minY: draftShape.y,
+            maxX: draftShape.x + draftShape.width,
+            maxY: draftShape.y + draftShape.height,
+            width: draftShape.width,
+            height: draftShape.height,
+          },
+          tags: createDefaultTags(),
+        });
+      }
+      setDraftShape(null);
+    }
+
+    const endedMode = dragModeRef.current;
+    dragModeRef.current = null;
+    dragStartRef.current = null;
+    detectStampLastRef.current = null;
+    setStatus(endedMode === "detect-drag" ? "検出ポイント編集を終了" : "操作完了");
+  }, [addShape, draftShape, selectedColor, viewMode]);
+
+  const onWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (viewMode === "sheet") return;
+    e.preventDefault();
+    const stage = stageRef.current;
+    if (!stage || !imageState.width) return;
+    const rect = stage.getBoundingClientRect();
+    const mx = e.clientX - rect.left;
+    const my = e.clientY - rect.top;
+    const factor = e.deltaY < 0 ? 1.1 : 0.9;
+    setView((prev) => {
+      const nextZoom = clamp(prev.zoom * factor, 0.2, 8);
+      return zoomAroundScreenPoint(prev, nextZoom, mx, my);
+    });
+  }, [imageState.width, viewMode]);
+
+  const deleteSelected = useCallback(() => {
+    if (!selection?.id) return;
+    setShapes((prev) => prev.filter((s) => s.id !== selection.id).map((s, i) => ({ ...s, index: i + 1 })));
+    setSelection(null);
+    setStatus("選択シェイプを削除しました。");
+  }, [selection]);
+
+  const cancelPolygon = useCallback(() => {
+    setPolygonDraftPoints([]);
+    setStatus("多角形作成をキャンセルしました。");
+  }, []);
+
+  const resetView = useCallback(() => {
+    setView(fitView(imageState.width, imageState.height, stageSize.width, stageSize.height));
+  }, [imageState]);
+
+  const retDetectSelected = useCallback(() => {
+    if (!selectedShape?.seed) {
+      setStatus("このシェイプは自動検出由来ではありません。");
+      return;
+    }
+    runDetect(selectedShape.seed);
+  }, [runDetect, selectedShape]);
+
+  const worldTransform = useMemo(
+    () => `translate(${view.offsetX}px, ${view.offsetY}px) scale(${view.zoom})`,
+    [view.offsetX, view.offsetY, view.zoom]
+  );
+
+  const stageImageStyle = useMemo<React.CSSProperties>(() => ({
+    position: "absolute",
+    left: 0,
+    top: 0,
+    width: imageState.width,
+    height: imageState.height,
+    objectFit: "fill",
+    userSelect: "none",
+    pointerEvents: "none",
+    display: "block",
+  }), [imageState.height, imageState.width]);
+
+  const detectHudStyle = useMemo<React.CSSProperties | null>(() => {
+    if (!detectHudAnchor) return null;
+    const x = detectHudAnchor.x * view.zoom + view.offsetX + 4;
+    const y = detectHudAnchor.y * view.zoom + view.offsetY - 2;
+    return {
+      position: "absolute",
+      left: x,
+      top: y,
+      transform: "translate(0, -100%)",
+      zIndex: 20,
+      pointerEvents: "auto",
+    };
+  }, [detectHudAnchor, view.offsetX, view.offsetY, view.zoom]);
+
+  return (
+    <div style={styles.app}>
+      <aside style={styles.left}>
+        <div style={styles.logo}>UN ROCHER STYLE</div>
+        <h1 style={styles.title}>課題制作アプリ vStage</h1>
+        <div style={styles.subtitle}>div + SVG ステージ方式</div>
+
+        <Section title="表示モード">
+          <div style={styles.row}>
+            <button style={viewMode === "editor" ? styles.buttonActive : styles.button} onClick={() => setViewMode("editor")}>編集</button>
+            <button style={viewMode === "sheet" ? styles.buttonActive : styles.button} onClick={() => setViewMode("sheet")}>シート</button>
+          </div>
+          <div style={styles.helpMini}>
+            V 選択 / H 移動 / C 〇 / R □ / P 多角形 / D 自動検出 / Enter確定 / Esc破棄 / Shiftドラッグ移動 / Shift+Altドラッグズーム
+          </div>
+        </Section>
+
+        <Section title="画像">
+          <div style={styles.row}>
+            <button style={styles.button} onClick={() => fileInputRef.current?.click()}>壁写真を開く</button>
+            <button style={styles.button} onClick={resetView}>表示リセット</button>
+          </div>
+          <div style={styles.smallText}>
+            {imageState.name ? `読込画像: ${imageState.name}` : "まだ画像が読み込まれていません"}
+          </div>
+        </Section>
+
+        <Section title="課題情報">
+          <Field label="課題名"><input style={styles.input} value={routeMeta.title} onChange={(e) => setRouteMeta((p) => ({ ...p, title: e.target.value }))} /></Field>
+          <div style={styles.grid2}>
+            <Field label="グレード"><input style={styles.input} value={routeMeta.grade} onChange={(e) => setRouteMeta((p) => ({ ...p, grade: e.target.value }))} /></Field>
+            <Field label="カラー名"><input style={styles.input} value={routeMeta.colorName} onChange={(e) => setRouteMeta((p) => ({ ...p, colorName: e.target.value }))} /></Field>
+          </div>
+          <Field label="エリア"><input style={styles.input} value={routeMeta.area} onChange={(e) => setRouteMeta((p) => ({ ...p, area: e.target.value }))} /></Field>
+          <Field label="製作者"><input style={styles.input} value={routeMeta.setter} onChange={(e) => setRouteMeta((p) => ({ ...p, setter: e.target.value }))} /></Field>
+          <div style={styles.grid2}>
+            <Field label="足ルール">
+              <select style={styles.input} value={routeMeta.footRule} onChange={(e) => setRouteMeta((p) => ({ ...p, footRule: e.target.value as FootRule }))}>
+                <option value="限定">限定</option>
+                <option value="自由">自由</option>
+              </select>
+            </Field>
+            <Field label="作成日"><input type="date" style={styles.input} value={routeMeta.createdAt} onChange={(e) => setRouteMeta((p) => ({ ...p, createdAt: e.target.value }))} /></Field>
+          </div>
+          <Field label="コメント"><textarea style={{ ...styles.input, minHeight: 90, resize: "vertical" }} value={routeMeta.comment} onChange={(e) => setRouteMeta((p) => ({ ...p, comment: e.target.value }))} /></Field>
+        </Section>
+
+        <Section title="シェイプツール">
+          <div style={styles.row}>
+            {[
+              ["select", "選択"],
+              ["pan", "移動"],
+              ["circle", "〇"],
+              ["rect", "□"],
+              ["polygon", "多角形"],
+              ["detect", "自動検出"],
+            ].map(([key, label]) => (
+              <button key={key} style={tool === key ? styles.buttonActive : styles.button} onClick={() => setTool(key as Tool)}>
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {tool === "polygon" && viewMode === "editor" && (
+            <div style={styles.row}>
+              <button style={styles.button} onClick={finalizePolygon}>多角形を確定 (Enter)</button>
+              <button style={styles.button} onClick={cancelPolygon}>キャンセル (Esc)</button>
+            </div>
+          )}
+
+          {tool === "detect" && viewMode === "editor" && (
+            <>
+              <Field label={`検出しきい値: ${threshold}`}>
+                <input type="range" min={8} max={160} value={threshold} onChange={(e) => setThreshold(Number(e.target.value))} style={{ width: "100%" }} />
+              </Field>
+              <label style={styles.check}>
+                <input type="checkbox" checked={detectDragMode} onChange={(e) => setDetectDragMode(e.target.checked)} />
+                ドラッグで検出ポイント追加
+              </label>
+              <div style={styles.smallText}>通常ドラッグで検出点を追加。Altドラッグで近くの検出点を減らします。近くで再開すると続きから検出します。閾値は160まで上げられます。</div>
+            </>
+          )}
+
+          {detectDraft && viewMode === "editor" && (
+            <div style={styles.detectBox}>
+              <div style={{ fontWeight: 800, marginBottom: 8 }}>自動検出プレビュー</div>
+              <div style={styles.smallText}>sample points: {detectSamplePoints.length}</div>
+              <div style={styles.smallText}>Altドラッグで近くの黄色点を消せます</div>
+              <div style={styles.smallText}>近くでドラッグ再開 → 続きから追加 / Altドラッグ → 検出点を減らす</div>
+              <div style={styles.smallText}>pixels: {detectDraft.count}</div>
+              <div style={styles.smallText}>poly points: {detectDraft.polygon.length}</div>
+              <div style={styles.smallText}>threshold: {detectDraft.threshold}</div>
+              <div style={styles.row}>
+                <button style={styles.buttonActive} onClick={finalizeDetect}>この形で追加</button>
+                <button style={styles.button} onClick={cancelDetect}>破棄</button>
+              </div>
+            </div>
+          )}
+
+                    <label style={styles.check}><input type="checkbox" checked={showLabels} onChange={(e) => setShowLabels(e.target.checked)} />ラベル表示</label>
+
+          <div style={styles.fieldMini}>シェイプ色</div>
+          <div style={styles.colorGrid}>
+            {SHAPE_COLORS.map((color) => (
+              <button
+                key={color}
+                style={{ ...styles.swatch, background: color, outline: selectedColor === color ? "3px solid #f472b6" : "1px solid rgba(255,255,255,0.12)" }}
+                onClick={() => setSelectedColor(color)}
+              />
+            ))}
+          </div>
+
+          <div style={styles.row}>
+            {viewMode === "editor" ? <button style={styles.button} onClick={() => setSelection(null)}>選択解除</button> : null}
+            {viewMode === "editor" ? <button style={styles.button} onClick={() => { setPolygonDraftPoints([]); setDetectDraft(null); setDraftShape(null); }}>作成中を解除</button> : null}
+          </div>
+
+          <div style={styles.help}>
+            添付の参照UIに寄せつつ、canvas ではなく div + SVG のステージ方式で組み直しています。Shiftドラッグで移動、Shift+Altドラッグでアンカー付きズーム。自動検出は近くで再開すると続きから検出します。
+          </div>
+        </Section>
+
+        <Section title="保存 / 書き出し">
+          <div style={styles.row}>
+            <button style={styles.button} onClick={saveLocal}>ブラウザ保存</button>
+            <button style={styles.button} onClick={loadLocal}>保存読込</button>
+          </div>
+          <div style={styles.row}>
+            <button style={styles.button} onClick={exportJson}>JSON書き出し</button>
+            <button style={styles.buttonActive} onClick={exportPng}>PNG書き出し</button>
+          </div>
+        </Section>
+      </aside>
+
+      <main style={styles.center}>
+        <div style={styles.toolbarCompact}>
+          <div style={styles.toolbarCompactTitle}>
+            {viewMode === "editor" ? "Stage Editor" : "Problem Sheet Preview"}
+          </div>
+          <div style={styles.statusCompact}>{status}</div>
+        </div>
+
+        {viewMode === "editor" ? (
+          <div style={styles.quickToolbar}>
+            {[
+              ["select", "V", "選択"],
+              ["pan", "H", "移動"],
+              ["circle", "C", "〇"],
+              ["rect", "R", "□"],
+              ["polygon", "P", "多角形"],
+              ["detect", "D", "自動検出"],
+            ].map(([key, short, label]) => (
+              <button
+                key={key}
+                style={tool === key ? styles.quickToolActive : styles.quickTool}
+                onClick={() => setTool(key as Tool)}
+              >
+                <span style={styles.quickToolKey}>{short}</span>
+                <span>{label}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+
+        <div style={styles.stageWrap}>
+          {viewMode === "editor" ? (
+            <div
+              ref={stageRef}
+              style={styles.stage}
+              onPointerDown={onStagePointerDown}
+              onPointerMove={onStagePointerMove}
+              onPointerUp={onStagePointerUp}
+              onPointerLeave={() => { setHoverImagePoint(null); onStagePointerUp(); }}
+              onWheel={onWheel}
+            >
+              {imageState.src ? (
+                <>
+                  <div
+                    style={{
+                      ...styles.worldLayer,
+                      width: imageState.width,
+                      height: imageState.height,
+                      transform: worldTransform,
+                    }}
+                  >
+                    <div style={styles.worldGrid} />
+                    <img src={imageState.src} alt="" style={stageImageStyle} />
+                    <svg
+                      viewBox={`0 0 ${imageState.width} ${imageState.height}`}
+                      preserveAspectRatio="none"
+                      style={{ ...styles.overlaySvg, width: imageState.width, height: imageState.height }}
+                    >
+                      {shapes.map((shape) => (
+                        <SvgShape
+                          key={shape.id}
+                          shape={shape}
+                          selected={selection?.kind === "shape" && selection.id === shape.id}
+                          showLabels={showLabels}
+                        />
+                      ))}
+
+                      {draftShape?.type === "circle" ? (
+                        <circle
+                          cx={draftShape.center.x}
+                          cy={draftShape.center.y}
+                          r={draftShape.radius}
+                          fill="rgba(125,211,252,0.18)"
+                          stroke="#7dd3fc"
+                          strokeWidth={1.5}
+                        />
+                      ) : null}
+
+                      {draftShape?.type === "rect" ? (
+                        <rect
+                          x={draftShape.x}
+                          y={draftShape.y}
+                          width={draftShape.width}
+                          height={draftShape.height}
+                          fill="rgba(125,211,252,0.18)"
+                          stroke="#7dd3fc"
+                          strokeWidth={1.5}
+                        />
+                      ) : null}
+
+                      {detectDraft ? (
+                        <>
+                          <polygon
+                            points={detectDraft.polygon.map((p) => `${p.x},${p.y}`).join(" ")}
+                            fill="rgba(255,216,77,0.22)"
+                            stroke="#ffd84d"
+                            strokeWidth={2}
+                          />
+                          {detectSamplePoints.map((pt, idx) => (
+                            <circle
+                              key={`sample_${idx}`}
+                              cx={pt.x}
+                              cy={pt.y}
+                              r={3.5}
+                              fill="#ffd84d"
+                              stroke="rgba(255,255,255,0.9)"
+                              strokeWidth={1}
+                            />
+                          ))}
+                        </>
+                      ) : null}
+
+                      {polygonDraftPoints.length > 0 ? (
+                        <g>
+                          <polyline
+                            points={[
+                              ...polygonDraftPoints.map((p) => `${p.x},${p.y}`),
+                              ...(hoverImagePoint ? [`${hoverImagePoint.x},${hoverImagePoint.y}`] : []),
+                            ].join(" ")}
+                            fill={polygonDraftPoints.length >= 3 ? "rgba(125,211,252,0.18)" : "none"}
+                            stroke="#7dd3fc"
+                            strokeWidth={1.5}
+                          />
+                          {polygonDraftPoints.length >= 3 ? (
+                            <circle
+                              cx={polygonDraftPoints[0].x}
+                              cy={polygonDraftPoints[0].y}
+                              r={7}
+                              fill="none"
+                              stroke="rgba(234,200,189,0.95)"
+                              strokeWidth={1.5}
+                            />
+                          ) : null}
+                          {polygonDraftPoints.map((p, idx) => (
+                            <circle key={idx} cx={p.x} cy={p.y} r={4} fill="#7dd3fc" />
+                          ))}
+                        </g>
+                      ) : null}
+                    </svg>
+                  </div>
+
+                  {detectHudStyle && detectDraft ? (
+                    <div
+                      ref={detectHudRef}
+                      data-detect-hud="true"
+                      style={detectHudStyle}
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                      }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div style={styles.detectHud}>
+                        <button
+                          data-detect-hud="true"
+                          style={styles.detectHudConfirm}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={finalizeDetect}
+                          title="この形で追加"
+                        >
+                          ✓
+                        </button>
+                        <button
+                          data-detect-hud="true"
+                          style={styles.detectHudCancel}
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={cancelDetect}
+                          title="破棄"
+                        >
+                          ×
+                        </button>
+                        <div
+                          ref={detectKnobWrapRef}
+                          data-detect-hud="true"
+                          style={{
+                            ...styles.detectHudKnobWrap,
+                            transform: `translateY(${(1 - (threshold - 8) / (160 - 8)) * 120 - 60}px)`,
+                          }}
+                          onPointerDown={beginThresholdDrag}
+                          title="上下ドラッグで閾値調整"
+                        >
+                          <div style={styles.detectHudKnob} />
+                          <div style={styles.detectHudValue}>{threshold.toFixed(2)}</div>
+                        </div>
+                      </div>
+                    </div>
+                  ) : null}
+                </>
+                            ) : (
+                <div style={styles.emptyStageMessage}>
+                  <div style={styles.emptyStageTitle}>壁写真を読み込んでください</div>
+                  <div style={styles.emptyStageSub}>〇 / □ / 多角形 / 自動検出 の4種シェイプに対応</div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <SheetPreview image={imageRef.current} imageState={imageState} routeMeta={routeMeta} shapes={shapes} />
+          )}
+        </div>
+      </main>
+
+      <aside style={styles.right}>
+        <Section title={`シェイプ一覧 (${shapes.length})`}>
+          <div style={styles.list}>
+            {shapes.length === 0 && <div style={styles.empty}>まだ追加されていません</div>}
+            {shapes.map((shape) => (
+              <button
+                key={shape.id}
+                style={{ ...styles.item, borderColor: selection?.kind === "shape" && selection.id === shape.id ? shape.color : "rgba(255,255,255,0.08)" }}
+                onClick={() => setSelection({ kind: "shape", id: shape.id })}
+              >
+                <span style={{ ...styles.dot, background: shape.color }} />
+                <div style={{ flex: 1, textAlign: "left" }}>
+                  <div style={{ fontWeight: 800, fontFamily: FONT_HEAD }}>{shape.shapeType} #{shape.index}</div>
+                  <div style={styles.smallText}>{shapeLabel(shape) || "属性なし"}</div>
+                </div>
+              </button>
+            ))}
+          </div>
+        </Section>
+
+        {selectedShape && (
+          <Section title="選択シェイプ">
+            <Field label="色">
+              <div style={styles.colorGrid}>
+                {SHAPE_COLORS.map((color) => (
+                  <button
+                    key={color}
+                    style={{ ...styles.swatch, background: color, outline: selectedShape.color === color ? "3px solid #f472b6" : "1px solid rgba(255,255,255,0.12)" }}
+                    onClick={() => setShapes((prev) => prev.map((s) => (s.id === selectedShape.id ? { ...s, color } : s)))}
+                  />
+                ))}
+              </div>
+            </Field>
+
+            <div style={styles.checkGroup}>
+              <label style={styles.check}><input type="checkbox" checked={selectedShape.tags.start} onChange={(e) => updateShapeTag(setShapes, selectedShape.id, "start", e.target.checked)} />S</label>
+              <label style={styles.check}><input type="checkbox" checked={selectedShape.tags.goal} onChange={(e) => updateShapeTag(setShapes, selectedShape.id, "goal", e.target.checked)} />G</label>
+              <label style={styles.check}><input type="checkbox" checked={selectedShape.tags.foot} onChange={(e) => updateShapeTag(setShapes, selectedShape.id, "foot", e.target.checked)} />FOOT</label>
+            </div>
+
+            <Field label="メモ">
+              <textarea
+                style={{ ...styles.input, minHeight: 80, resize: "vertical" }}
+                value={selectedShape.tags.memo}
+                onChange={(e) =>
+                  setShapes((prev) =>
+                    prev.map((s) =>
+                      s.id === selectedShape.id ? { ...s, tags: { ...s.tags, memo: e.target.value } } : s
+                    )
+                  )
+                }
+              />
+            </Field>
+
+            <div style={styles.smallText}>type: {selectedShape.shapeType}</div>
+            <div style={styles.smallText}>bounds: {Math.round(selectedShape.bounds.width)} × {Math.round(selectedShape.bounds.height)}</div>
+
+            <div style={styles.row}>
+              <button style={styles.button} onClick={retDetectSelected}>自動検出で再取得</button>
+              <button style={styles.dangerBtn} onClick={deleteSelected}>削除</button>
+            </div>
+          </Section>
+        )}
+      </aside>
+
+      <input ref={fileInputRef} type="file" accept="image/*" style={{ display: "none" }} onChange={(e) => e.target.files?.[0] && loadImage(e.target.files[0])} />
+    </div>
+  );
+}
+
+function SheetPreview({
+  image,
+  imageState,
+  routeMeta,
+  shapes,
+}: {
+  image: HTMLImageElement | null;
+  imageState: ImageState;
+  routeMeta: RouteMeta;
+  shapes: ShapeItem[];
+}) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  useEffect(() => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const ctx = c.getContext("2d");
+    if (!ctx) return;
+    renderSheetCanvas(ctx, image, imageState, routeMeta, shapes);
+  }, [image, imageState, routeMeta, shapes]);
+
+  return (
+    <div style={styles.sheetWrap}>
+      <canvas ref={canvasRef} width={DEFAULT_STAGE_W} height={DEFAULT_STAGE_H} style={styles.sheetCanvas} />
+    </div>
+  );
+}
+
+const styles: Record<string, React.CSSProperties> = {
+  app: {
+    display: "grid",
+    gridTemplateColumns: "320px minmax(0,1fr) 340px",
+    gap: 12,
+    height: "100vh",
+    padding: 10,
+    boxSizing: "border-box",
+    background: "linear-gradient(180deg, #f5fbfb 0%, #edf6f7 100%)",
+    color: INK_MAIN,
+    fontFamily: FONT_BODY,
+  },
+  left: {
+    background: "rgba(255,255,255,0.96)",
+    border: "1px solid rgba(65,180,187,0.14)",
+    borderRadius: 24,
+    padding: 16,
+    overflow: "auto",
+    boxShadow: "0 10px 30px rgba(65,180,187,0.08)",
+    backdropFilter: "blur(10px)",
+  },
+  center: { display: "flex", flexDirection: "column", gap: 8, minWidth: 0 },
+  right: {
+    background: "rgba(255,255,255,0.96)",
+    border: "1px solid rgba(65,180,187,0.14)",
+    borderRadius: 24,
+    padding: 16,
+    overflow: "auto",
+    boxShadow: "0 10px 30px rgba(65,180,187,0.08)",
+    backdropFilter: "blur(10px)",
+  },
+  logo: { color: UNR_BLUE, fontSize: 12, fontWeight: 800, letterSpacing: "0.22em", marginBottom: 8, fontFamily: FONT_HEAD },
+  title: { margin: 0, fontSize: 34, lineHeight: 1.05, fontWeight: 900, fontFamily: FONT_HEAD, color: INK_HEAD },
+  subtitle: { color: INK_SUB, fontSize: 14, marginTop: 8, marginBottom: 18 },
+  sectionTitle: { fontSize: 13, fontWeight: 900, letterSpacing: "0.08em", textTransform: "uppercase", color: INK_HEAD, marginBottom: 10, fontFamily: FONT_HEAD },
+  fieldLabel: { marginBottom: 6, fontSize: 12, letterSpacing: "0.08em", color: INK_SUB, fontWeight: 800 },
+  fieldMini: { marginBottom: 8, fontSize: 12, letterSpacing: "0.08em", color: INK_SUB, fontWeight: 800 },
+  input: {
+    width: "100%",
+    boxSizing: "border-box",
+    background: "rgba(255,255,255,0.98)",
+    color: INK_MAIN,
+    border: "1px solid rgba(65,180,187,0.14)",
+    borderRadius: 14,
+    padding: "10px 12px",
+    outline: "none",
+    fontFamily: FONT_BODY,
+    boxShadow: "inset 0 1px 0 rgba(255,255,255,0.65)",
+  },
+  grid2: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 },
+  row: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 },
+  button: {
+    background: "rgba(255,255,255,0.98)",
+    color: INK_MAIN,
+    border: "1px solid rgba(65,180,187,0.16)",
+    borderRadius: 14,
+    padding: "10px 12px",
+    cursor: "pointer",
+    fontFamily: FONT_BODY,
+    boxShadow: "0 4px 12px rgba(65,180,187,0.06)",
+  },
+  buttonActive: {
+    background: UNR_BLUE,
+    color: "#ffffff",
+    border: "1px solid rgba(65,180,187,0.9)",
+    borderRadius: 14,
+    padding: "10px 12px",
+    cursor: "pointer",
+    fontFamily: FONT_BODY,
+    boxShadow: "0 8px 18px rgba(65,180,187,0.22)",
+  },
+  dangerBtn: {
+    background: UNR_PINK,
+    color: INK_MAIN,
+    border: "1px solid rgba(234,200,189,0.9)",
+    borderRadius: 14,
+    padding: "10px 12px",
+    cursor: "pointer",
+    fontFamily: FONT_BODY,
+  },
+  check: { display: "flex", alignItems: "center", gap: 8, fontSize: 13, color: INK_MAIN, marginBottom: 8 },
+  checkGroup: { display: "flex", gap: 14, flexWrap: "wrap", marginBottom: 10 },
+  help: {
+    background: "linear-gradient(180deg, rgba(65,180,187,0.08) 0%, rgba(255,255,255,0.9) 100%)",
+    border: "1px solid rgba(65,180,187,0.12)",
+    borderRadius: 16,
+    padding: 12,
+    color: INK_SUB,
+    fontSize: 13,
+    lineHeight: 1.6,
+    marginBottom: 12,
+  },
+  helpMini: {
+    background: "rgba(65,180,187,0.08)",
+    border: "1px solid rgba(65,180,187,0.10)",
+    borderRadius: 12,
+    padding: "10px 12px",
+    color: INK_SUB,
+    fontSize: 12,
+    lineHeight: 1.5,
+  },
+  colorGrid: { display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8, marginBottom: 12 },
+  swatch: { width: "100%", aspectRatio: "1 / 1", borderRadius: 999, border: "none", cursor: "pointer" },
+  detectBox: {
+    background: "linear-gradient(180deg, rgba(255,245,214,0.95) 0%, rgba(255,255,255,0.92) 100%)",
+    border: "1px solid rgba(255,216,77,0.35)",
+    borderRadius: 16,
+    padding: 12,
+  },
+  detectHud: {
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    padding: 0,
+  },
+  detectHudKnobWrap: {
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    minHeight: 132,
+    cursor: "ns-resize",
+    touchAction: "none",
+    userSelect: "none",
+    willChange: "transform",
+  },
+  detectHudKnob: {
+    width: 16,
+    height: 16,
+    borderRadius: 999,
+    background: UNR_BLUE,
+    border: "2px solid #fff",
+    boxShadow: "0 4px 10px rgba(65,180,187,0.22)",
+    flex: "0 0 auto",
+  },
+  detectHudValue: {
+    minWidth: 28,
+    textAlign: "left",
+    fontFamily: FONT_HEAD,
+    fontSize: 14,
+    fontWeight: 800,
+    color: INK_HEAD,
+    lineHeight: 1,
+    textShadow: "0 1px 2px rgba(255,255,255,0.75)",
+  },
+  detectHudConfirm: {
+    width: 28,
+    height: 28,
+    borderRadius: 999,
+    border: "1px solid rgba(65,180,187,0.9)",
+    background: UNR_BLUE,
+    color: "#fff",
+    cursor: "pointer",
+    fontFamily: FONT_HEAD,
+    fontSize: 15,
+    lineHeight: 1,
+  },
+  detectHudCancel: {
+    width: 28,
+    height: 28,
+    borderRadius: 999,
+    border: "1px solid rgba(234,200,189,0.9)",
+    background: UNR_PINK,
+    color: INK_MAIN,
+    cursor: "pointer",
+    fontFamily: FONT_HEAD,
+    fontSize: 15,
+    lineHeight: 1,
+  },
+  toolbarCompact: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    background: "rgba(255,255,255,0.96)",
+    border: "1px solid rgba(65,180,187,0.14)",
+    borderRadius: 18,
+    padding: "8px 12px",
+    boxShadow: "0 8px 24px rgba(65,180,187,0.06)",
+  },
+  toolbarCompactTitle: { fontWeight: 900, fontSize: 17, fontFamily: FONT_HEAD, color: INK_HEAD, lineHeight: 1.1 },
+  statusCompact: { fontSize: 12, color: INK_SUB, maxWidth: 460, textAlign: "right", lineHeight: 1.35 },
+  quickToolbar: {
+    display: "flex",
+    gap: 6,
+    flexWrap: "wrap",
+    background: "rgba(255,255,255,0.96)",
+    border: "1px solid rgba(65,180,187,0.14)",
+    borderRadius: 16,
+    padding: 8,
+    boxShadow: "0 6px 18px rgba(65,180,187,0.05)",
+  },
+  quickTool: {
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    background: "rgba(255,255,255,0.98)",
+    color: INK_MAIN,
+    border: "1px solid rgba(65,180,187,0.12)",
+    borderRadius: 10,
+    padding: "6px 10px",
+    cursor: "pointer",
+    fontFamily: FONT_BODY,
+  },
+  quickToolActive: {
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    background: UNR_BLUE,
+    color: "#fff",
+    border: "1px solid rgba(65,180,187,0.9)",
+    borderRadius: 10,
+    padding: "6px 10px",
+    cursor: "pointer",
+    fontFamily: FONT_BODY,
+    boxShadow: "0 6px 14px rgba(65,180,187,0.16)",
+  },
+  quickToolKey: {
+    minWidth: 20,
+    height: 20,
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 999,
+    background: "rgba(255,255,255,0.22)",
+    fontFamily: FONT_HEAD,
+    fontSize: 11,
+    fontWeight: 800,
+  },
+  stageWrap: {
+    flex: 1,
+    minHeight: 0,
+    background: "rgba(255,255,255,0.9)",
+    border: "1px solid rgba(65,180,187,0.14)",
+    borderRadius: 20,
+    padding: 6,
+    display: "flex",
+    overflow: "hidden",
+    boxShadow: "0 8px 24px rgba(65,180,187,0.06)",
+  },
+  stage: {
+    position: "relative",
+    width: "100%",
+    height: "100%",
+    minHeight: 420,
+    borderRadius: 18,
+    overflow: "hidden",
+    background: "#eef7f8",
+    touchAction: "none",
+    userSelect: "none",
+  },
+  stageGrid: {
+    position: "absolute",
+    inset: 0,
+    backgroundImage:
+      "linear-gradient(to right, rgba(65,180,187,0.04) 1px, transparent 1px), linear-gradient(to bottom, rgba(65,180,187,0.04) 1px, transparent 1px)",
+    backgroundSize: `${(40 / DEFAULT_STAGE_W) * 100}% ${(40 / DEFAULT_STAGE_H) * 100}%`,
+    pointerEvents: "none",
+  },
+  worldLayer: {
+    position: "absolute",
+    left: 0,
+    top: 0,
+    overflow: "visible",
+    pointerEvents: "none",
+    transformOrigin: "0 0",
+  },
+  worldGrid: {
+    position: "absolute",
+    inset: 0,
+    backgroundImage:
+      "linear-gradient(to right, rgba(65,180,187,0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(65,180,187,0.08) 1px, transparent 1px)",
+    backgroundSize: "40px 40px",
+    pointerEvents: "none",
+  },
+  overlaySvg: {
+    position: "absolute",
+    left: 0,
+    top: 0,
+    overflow: "visible",
+    pointerEvents: "none",
+  },
+  emptyStageMessage: {
+    position: "absolute",
+    left: 32,
+    top: 32,
+    color: INK_HEAD,
+    pointerEvents: "none",
+  },
+  emptyStageTitle: {
+    fontSize: 28,
+    fontFamily: FONT_HEAD,
+    fontWeight: 800,
+    marginBottom: 8,
+  },
+  emptyStageSub: {
+    fontSize: 14,
+    color: INK_SUB,
+  },
+  sheetWrap: {
+    flex: 1,
+    minHeight: 0,
+    background: "rgba(255,255,255,0.9)",
+    border: "1px solid rgba(65,180,187,0.14)",
+    borderRadius: 20,
+    padding: 10,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    overflow: "hidden",
+  },
+  sheetCanvas: {
+    width: "100%",
+    maxWidth: DEFAULT_STAGE_W,
+    aspectRatio: `${DEFAULT_STAGE_W} / ${DEFAULT_STAGE_H}`,
+    borderRadius: 16,
+    border: "1px solid rgba(65,180,187,0.14)",
+    background: "#fffdfa",
+    display: "block",
+  },
+  list: { display: "flex", flexDirection: "column", gap: 8 },
+  item: {
+    display: "flex",
+    alignItems: "center",
+    gap: 10,
+    background: "rgba(255,255,255,0.98)",
+    color: INK_MAIN,
+    border: "1px solid rgba(65,180,187,0.12)",
+    borderRadius: 16,
+    padding: 10,
+    cursor: "pointer",
+    boxShadow: "0 4px 12px rgba(65,180,187,0.05)",
+  },
+  dot: { width: 14, height: 14, borderRadius: 999, flex: "0 0 auto" },
+  smallText: { fontSize: 12, color: INK_SUB, marginBottom: 4 },
+  empty: { color: INK_SUB, fontSize: 13, padding: "10px 0" },
+};
