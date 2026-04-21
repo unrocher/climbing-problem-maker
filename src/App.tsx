@@ -2122,6 +2122,7 @@ export default function App() {
   const dragStartRef = useRef<any>(null);
   const touchPointersRef = useRef<Map<number, { clientX: number; clientY: number }>>(new Map());
   const touchGestureRef = useRef<{ anchorWorldX: number; anchorWorldY: number; startDistance: number; startZoom: number } | null>(null);
+  const pendingMarkerRef = useRef<MarkerItem | null>(null);
   const detectSeedRef = useRef<Point | null>(null);
   const detectStampLastRef = useRef<Point | null>(null);
   const detectDraftRef = useRef<DetectDraft | null>(null);
@@ -3434,6 +3435,8 @@ export default function App() {
         if (dragModeRef.current === "new-circle" || dragModeRef.current === "new-rect") {
           setDraftShape(null);
         }
+        // ピンチ/2本指移動が始まったらマーカーpendingをキャンセル
+        pendingMarkerRef.current = null;
         resetToolDraftsForViewGesture();
         dragModeRef.current = "touch-gesture";
         dragStartRef.current = null;
@@ -3764,6 +3767,11 @@ export default function App() {
         scale: 3,
         text: activeMarkerKind === "text" ? "TEXT" : undefined,
       };
+      // タッチ操作はピンチ/2本指移動との誤配置を防ぐため pointerUp まで保留する
+      if (e.pointerType === "touch") {
+        pendingMarkerRef.current = next;
+        return;
+      }
       setMarkers((prev) => [...prev, next]);
       setSelection({ kind: "marker", id: next.id });
       setMultiSelection({ shapeIds: [], markerIds: [] });
@@ -4081,6 +4089,16 @@ export default function App() {
         }
         return;
       }
+    }
+
+    // タッチで保留していたマーカーを確定（ジェスチャーが発生しなかった場合のみ）
+    if (pendingMarkerRef.current) {
+      const pending = pendingMarkerRef.current;
+      pendingMarkerRef.current = null;
+      setMarkers((prev) => [...prev, pending]);
+      setSelection({ kind: "marker", id: pending.id });
+      setMultiSelection({ shapeIds: [], markerIds: [] });
+      setStatus("アイコンを配置しました。");
     }
 
     if (draftShape?.type === "circle") {
